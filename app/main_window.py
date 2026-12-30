@@ -15,7 +15,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QTextEdit, QFrame, QGroupBox, QScrollArea, QLineEdit,
-    QFileDialog, QMessageBox, QCheckBox
+    QFileDialog, QMessageBox, QCheckBox, QGridLayout, QInputDialog
 )
 
 from app.serial_session import SerialSession, TestCancelled
@@ -274,6 +274,149 @@ class DisplayDropdownRow(QFrame):
         self.pill.setStyleSheet(PILL_IDLE)
 
 
+def inspection_key(group, item):
+    """test_results key of one manual inspection item."""
+    slug = lambda t: re.sub(r"[^a-z0-9]+", "_", t.lower()).strip("_")
+    return f"inspect_{slug(group)}_{slug(item)}"
+
+
+class InspectionGroup(QWidget):
+    """One titled list of inspection items plus an "All OK" shortcut.
+
+    An item is either
+      - "VDD_3V3"                        a plain tick box (tick = OK), or
+      - ("Component Missing", "Missing", "prompt text")
+                                         a fault item: tick box "No Component
+                                         Missing" plus a "Missing..." button
+                                         that opens a dialog to list the
+                                         faults (e.g. R12, C45).
+    on_change(group, item, status, detail) fires on every change, with
+    status "PASS", "FAIL" or None (not checked).
+    """
+
+    def __init__(self, group, items, on_change):
+        super().__init__()
+        self.group = group
+        self.on_change = on_change
+        self.boxes = {}
+        self.faults = {}      # item -> (fault word, prompt, detail label)
+        self.reports = {}     # item -> fault text entered by the operator
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 4)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        title = QLabel(group)
+        title.setStyleSheet("color: #63b3ed; font-weight: bold;")
+        all_btn = QPushButton("All OK")
+        all_btn.setCursor(Qt.PointingHandCursor)
+        all_btn.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        all_btn.setToolTip(f"Tick every item in {group} that has no fault reported")
+        all_btn.clicked.connect(self.tick_all)
+        header.addWidget(title, 1)
+        header.addWidget(all_btn, 0)
+        layout.addLayout(header)
+
+        plain = [it for it in items if isinstance(it, str)]
+        fault_items = [it for it in items if not isinstance(it, str)]
+
+        for name, word, prompt in fault_items:
+            row = QHBoxLayout()
+            row.setContentsMargins(8, 0, 0, 0)
+            box = QCheckBox(f"No {name}")
+            box.setCursor(Qt.PointingHandCursor)
+            box.toggled.connect(lambda checked, it=name: self._on_toggled(it, checked))
+            btn = QPushButton(f"{word}...")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(
+                "QPushButton { padding: 2px 10px; font-size: 11px; color: #e35b5b; border: 1px solid #5a2a2a; }"
+                "QPushButton:hover { background-color: #3a1414; border: 1px solid #e35b5b; }"
+            )
+            btn.setToolTip(f"Report {name.lower()}: opens a box to list them")
+            btn.clicked.connect(lambda _=False, it=name: self.report_fault(it))
+            row.addWidget(box, 1)
+            row.addWidget(btn, 0)
+            layout.addLayout(row)
+
+            detail = QLabel("")
+            detail.setWordWrap(True)
+            detail.setStyleSheet("color: #e35b5b; font-size: 11px; padding-left: 30px;")
+            detail.hide()
+            layout.addWidget(detail)
+
+            self.boxes[name] = box
+            self.faults[name] = (word, prompt, detail)
+
+        if plain:
+            grid = QGridLayout()
+            grid.setContentsMargins(8, 0, 0, 0)
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(4)
+            columns = 2
+            for i, item in enumerate(plain):
+                box = QCheckBox(item)
+                box.setCursor(Qt.PointingHandCursor)
+                box.toggled.connect(lambda checked, it=item: self._on_toggled(it, checked))
+                self.boxes[item] = box
+                grid.addWidget(box, i // columns, i % columns)
+            layout.addLayout(grid)
+
+    @staticmethod
+    def item_name(item):
+        return item if isinstance(item, str) else item[0]
+
+    def _set_box(self, item, checked):
+        box = self.boxes[item]
+        box.blockSignals(True)
+        box.setChecked(checked)
+        box.blockSignals(False)
+
+    def _set_report(self, item, text):
+        word, _prompt, detail = self.faults[item]
+        if text:
+            self.reports[item] = text
+            detail.setText(f"{word}: {text}")
+            detail.show()
+        else:
+            self.reports.pop(item, None)
+            detail.clear()
+            detail.hide()
+
+    def _on_toggled(self, item, checked):
+        if checked and item in self.reports:
+            # Ticked as OK: the earlier fault report no longer applies
+            self._set_report(item, "")
+        self.on_change(self.group, item, "PASS" if checked else None, "")
+
+    def report_fault(self, item):
+        word, prompt, _detail = self.faults[item]
+        text, ok = QInputDialog.getMultiLineText(
+            self, f"{self.group}: {item}", prompt, self.reports.get(item, "")
+        )
+        if not ok:
+            return
+        text = ", ".join(part.strip() for part in re.split(r"[\n,]+", text) if part.strip())
+        if text:
+            self._set_box(item, False)
+            self._set_report(item, text)
+            self.on_change(self.group, item, "FAIL", text)
+        elif item in self.reports:
+            self._set_report(item, "")
+            self.on_change(self.group, item, None, "")
+
+    def tick_all(self):
+        for item, box in self.boxes.items():
+            if item not in self.reports:
+                box.setChecked(True)
+
+    def reset(self):
+        for item in self.boxes:
+            self._set_box(item, False)
+            if item in self.faults:
+                self._set_report(item, "")
+
+
 class TestPage(QWidget):
     def __init__(self, board_key, board_info, on_back):
         super().__init__()
@@ -283,6 +426,7 @@ class TestPage(QWidget):
         self.peripherals = board_info.get("peripherals", [])
         self.controls_cfg = board_info.get("controls", {})
         self.displays_cfg = board_info.get("displays", [])
+        self.inspection_cfg = board_info.get("inspection", [])
         self.on_back = on_back
 
         self.session = SerialSession()
@@ -291,6 +435,7 @@ class TestPage(QWidget):
 
         self.rows = {}
         self.display_rows = {}
+        self.inspection_groups = []
         self.active_runner = None
         self.dtbo_runner = None
         self._queue = []
@@ -573,7 +718,50 @@ class TestPage(QWidget):
             scroll_layout.addWidget(dtbo_group)
 
         # -------------------------------------------------------------
-        # 3. DYNAMIC PERIPHERAL TESTS
+        # 3. POWER & VISUAL INSPECTION (manual tick boxes)
+        # -------------------------------------------------------------
+        if self.inspection_cfg:
+            # Collapsible like CONNECTIONS; open by default as it is the
+            # first step for every SOM. The header shows "<ok>/<total> OK".
+            inspect_group = QGroupBox()
+            inspect_layout = QVBoxLayout(inspect_group)
+            inspect_layout.setContentsMargins(10, 10, 10, 10)
+            inspect_layout.setSpacing(8)
+
+            inspect_bar = QHBoxLayout()
+            inspect_bar.setSpacing(6)
+            self.inspect_toggle_btn = QPushButton()
+            self.inspect_toggle_btn.setCheckable(True)
+            self.inspect_toggle_btn.setChecked(True)
+            self.inspect_toggle_btn.setCursor(Qt.PointingHandCursor)
+            self.inspect_toggle_btn.setStyleSheet(
+                "QPushButton { text-align: left; font-weight: bold; border: none; padding: 4px; color: #63b3ed; }"
+                "QPushButton:hover { color: #90cdf4; }"
+            )
+            self.inspect_toggle_btn.clicked.connect(self._toggle_inspection_panel)
+            self.inspect_summary_lbl = QLabel()
+            inspect_bar.addWidget(self.inspect_toggle_btn, 1)
+            inspect_bar.addWidget(self.inspect_summary_lbl, 0)
+            inspect_layout.addLayout(inspect_bar)
+
+            self.inspect_content_widget = QWidget()
+            content = QVBoxLayout(self.inspect_content_widget)
+            content.setContentsMargins(0, 0, 0, 0)
+            content.setSpacing(6)
+            hint = QLabel("Tick each item once it is checked OK.")
+            hint.setStyleSheet("color: #8a97a8; font-size: 11px; font-weight: normal;")
+            content.addWidget(hint)
+            for group_name, items in self.inspection_cfg:
+                grp = InspectionGroup(group_name, items, self.on_inspection_changed)
+                self.inspection_groups.append(grp)
+                content.addWidget(grp)
+            inspect_layout.addWidget(self.inspect_content_widget)
+            scroll_layout.addWidget(inspect_group)
+            self._toggle_inspection_panel(True)
+            self._update_inspection_summary()
+
+        # -------------------------------------------------------------
+        # 4. DYNAMIC PERIPHERAL TESTS
         # -------------------------------------------------------------
         periph_group = QGroupBox("Peripheral Tests")
         periph_layout = QVBoxLayout(periph_group)
@@ -596,7 +784,7 @@ class TestPage(QWidget):
         scroll_layout.addWidget(periph_group)
 
         # -------------------------------------------------------------
-        # 4. DYNAMIC DISPLAYS
+        # 5. DYNAMIC DISPLAYS
         # -------------------------------------------------------------
         if self.displays_cfg:
             display_group = QGroupBox("Displays")
@@ -620,6 +808,33 @@ class TestPage(QWidget):
         layout.addWidget(conn_group)
         layout.addWidget(periph_scroll, 1)
         return panel
+
+    def _toggle_inspection_panel(self, checked):
+        self.inspect_content_widget.setVisible(checked)
+        self.inspect_toggle_btn.setText(
+            # "&&" shows a literal "&" (a single "&" marks a shortcut key)
+            "POWER && VISUAL INSPECTION  ▼" if checked else "POWER && VISUAL INSPECTION  ▶"
+        )
+
+    def _update_inspection_summary(self):
+        if not self.inspection_groups:
+            return
+        total = ok = failed = 0
+        for grp in self.inspection_groups:
+            for item, box in grp.boxes.items():
+                total += 1
+                ok += box.isChecked()
+                failed += item in grp.reports
+        if failed:
+            color, text = "#e35b5b", f"{failed} FAULT" + ("S" if failed > 1 else "")
+        elif ok == total:
+            color, text = "#5be18c", f"{ok}/{total} OK"
+        elif ok:
+            color, text = "#e3b34a", f"{ok}/{total} OK"
+        else:
+            color, text = "#8a97a8", f"{ok}/{total} OK"
+        self.inspect_summary_lbl.setText(text)
+        self.inspect_summary_lbl.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 10px;")
 
     def _toggle_connections_panel(self, checked):
         self.conn_content_widget.setVisible(checked)
@@ -732,6 +947,10 @@ class TestPage(QWidget):
         for display_row in self.display_rows.values():
             display_row.reset()
 
+        for grp in self.inspection_groups:
+            grp.reset()
+        self._update_inspection_summary()
+
         som_serial, evb_serial = self.get_full_serials()
         self.append_terminal(f"\n[▶] Ready for Next SOM. SOM Serial: {som_serial} | EVB Serial: {evb_serial}\n")
 
@@ -750,8 +969,15 @@ class TestPage(QWidget):
         if not path:
             return
 
-        # One column per peripheral defined in the board's config.py
-        field_mapping = {key: name for key, name, _fn in self.peripherals}
+        # One column per inspection item and per peripheral defined in the
+        # board's config.py. Inspection first, as it is done first.
+        field_mapping = {}
+        for group_name, items in self.inspection_cfg:
+            for item in items:
+                name = InspectionGroup.item_name(item)
+                field_mapping[inspection_key(group_name, name)] = f"{group_name} - {name}"
+        for key, name, _fn in self.peripherals:
+            field_mapping[key] = name
         for d_name in self.displays_cfg:
             field_mapping[f"display_{d_name}"] = d_name
 
@@ -768,35 +994,30 @@ class TestPage(QWidget):
 
             for test_key, col_header in field_mapping.items():
                 res = results.get(test_key, {})
-                row[col_header] = res.get("status", "NOT TESTED")
+                default = "NOT CHECKED" if test_key.startswith("inspect_") else "NOT TESTED"
+                row[col_header] = res.get("status", default)
 
             report_rows.append(row)
 
         try:
             if path.endswith(".xlsx"):
                 try:
-                    import pandas as pd
-                    from openpyxl.styles import PatternFill, Font
+                    # Same layout as the paper report (AM64X_Test_Report.xlsx):
+                    # "Power & Visual Inspection" + "Peripheral Test" sheets
+                    from app.report_excel import write_report
 
-                    df = pd.DataFrame(report_rows)
-
-                    with pd.ExcelWriter(path, engine='openpyxl') as writer:
-                        df.to_excel(writer, sheet_name='Test Results', index=False)
-                        ws = writer.sheets['Test Results']
-
-                        pass_fill = PatternFill(start_color="28A745", end_color="28A745", fill_type="solid")
-                        fail_fill = PatternFill(start_color="DC3545", end_color="DC3545", fill_type="solid")
-                        white_font = Font(color="FFFFFF", bold=True)
-
-                        for row in ws.iter_rows(min_row=2, max_row=len(df) + 1, min_col=1, max_col=len(df.columns)):
-                            for cell in row:
-                                val = str(cell.value).strip().upper()
-                                if val == "PASS":
-                                    cell.fill = pass_fill
-                                    cell.font = white_font
-                                elif val == "FAIL":
-                                    cell.fill = fail_fill
-                                    cell.font = white_font
+                    periph_cols = [(key, name) for key, name, _fn in self.peripherals]
+                    periph_cols += [(f"display_{d}", d) for d in self.displays_cfg]
+                    write_report(
+                        path,
+                        self.board_display_name,
+                        self.som_part_input.text().strip(),
+                        list(self.saved_sessions.values()),
+                        self.inspection_cfg,
+                        periph_cols,
+                        inspection_key,
+                        InspectionGroup.item_name,
+                    )
 
                 except ImportError:
                     path = path.replace(".xlsx", ".csv")
@@ -870,6 +1091,19 @@ class TestPage(QWidget):
             "detail": f"Manual visual inspection set to {'PASS' if passed else 'FAIL'}"
         }
         self.append_terminal(f"[{status}] Visual inspection for {display_name}: set to {status} by operator.\n")
+
+    def on_inspection_changed(self, group, item, status, detail):
+        key = inspection_key(group, item)
+        if status == "PASS":
+            self.test_results[key] = {"status": "PASS", "detail": f"{group}: {item} ticked OK by operator"}
+            self.append_terminal(f"[PASS] {group}: {item} checked OK by operator.\n")
+        elif status == "FAIL":
+            self.test_results[key] = {"status": f"FAIL: {detail}", "detail": f"{group}: {item} - {detail}"}
+            self.append_terminal(f"[FAIL] {group}: {item} - {detail}\n")
+        else:
+            self.test_results.pop(key, None)
+            self.append_terminal(f"[--] {group}: {item} not checked.\n")
+        self._update_inspection_summary()
 
     def _handle_back(self):
         if self.session.is_connected():

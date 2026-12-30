@@ -6,13 +6,23 @@ Desktop app (Windows/Linux) for testing embedded board peripherals over the
 debug UART. Open it, pick an evaluation board from the catalog, connect
 to its debug UART, and run one-click pass/fail checks for each peripheral.
 
-**Current version: 1.1.0.** The version is set in `app/version.py`, and
+**Current version: 1.3.0.** The version is set in `app/version.py`, and
 the changes in each version are listed in [CHANGELOG.md](CHANGELOG.md).
 When you change the app, bump the version and add a changelog entry.
 The top of CHANGELOG.md explains which number to raise for which kind of
 change, with examples.
 
+**Windows exe:** see [BUILD.md](BUILD.md). On a Windows PC, run
+`build_windows.bat` to get `dist\Calixto-SOM-Testing-Suite-v<version>.exe`.
+It has the same version number as the Linux app. To set it up on a
+Windows test PC (drivers, folder, shortcut, updates), see
+[INSTALL_WINDOWS.md](INSTALL_WINDOWS.md).
+
 ## Supported boards
+
+To add a board, see [CONTRIBUTING.md](CONTRIBUTING.md): folder layout,
+config keys, how to write tests that can't pass by mistake, how engineers
+send a board as a git patch, and how maintainers apply it.
 
 - **AM62L-STAMP-EVB** — eMMC, USB Host, USB OTG, RTC, Ethernet, CAN, RS485 (fully tested; MIPI DSI / Parallel RGB via DTBO)
 - **AM64X-OPTIMA-EVB** — eMMC, USB Host, RTC, Ethernet 0/1/2, CAN, RS485
@@ -61,7 +71,16 @@ tools/usb_can_adapter_v1.py standalone USB-CAN adapter script (not imported by t
 2. The board's boot log and shell prompt appear live in the terminal pane.
    You can type commands directly (e.g. log in, `ls`, anything) using the
    input box at the bottom — it's a real interactive terminal.
-3. Click any peripheral button to run its test, or **Run All Tests** to
+3. Boards with a **Power & Visual Inspection** section (AM64X-OPTIMA):
+   check the SOM and measure each voltage rail, then tick each item that
+   is OK (**All OK** ticks a whole group). If components are missing or
+   damaged, click **Missing...** / **Damaged...** and list them. Ticked
+   items are exported as `PASS`, reported faults as `FAIL: <list>`, and
+   unticked items as `NOT CHECKED`. The box folds like CONNECTIONS.
+   **Export Results** (.xlsx) writes the paper-report layout: a
+   "Power & Visual Inspection" sheet and a "Peripheral Test" sheet. The items are set per board in
+   `config.py` under `"inspection"`.
+4. Click any peripheral button to run its test, or **Run All Tests** to
    go through all of them in sequence. Run All first sends `root` and
    waits for the shell prompt, so it works straight after a reboot.
    **Cancel Tests** stops the running test and skips the rest. Each
@@ -72,11 +91,11 @@ tools/usb_can_adapter_v1.py standalone USB-CAN adapter script (not imported by t
 
 | Peripheral | Command(s) sent | Pass condition |
 |---|---|---|
-| Ethernet | `ifconfig`, then `ping -c 10 8.8.8.8` | Non-loopback IP found **and** all 10 ping replies received |
-| USB Host | `lsusb` | A device is listed besides the standard Linux root hub |
-| eMMC | `lsblk` | An `mmcblk*` device line is found, size captured |
-| RTC | `hwclock` (x5, 1.5s apart) | At least 2 of 5 timestamps differ (clock is ticking) |
-| Camera Detect | `dmesg \| grep "ov"` | Output contains a registered/detected keyword |
+| Ethernet | `/sys/class/net/<iface>/carrier`, `ifconfig <iface>`, then `ping -I <iface> -c 10 8.8.8.8` | Link up (carrier 1), non-loopback IP **and** 10/10 ping replies **through that port**. Boards with no interface name set skip the link check and ping through the default route |
+| USB Host | reads `/sys/bus/usb/devices/*` (vendor:product, class, name) | A device other than a root hub (`usbN`) or a hub chip (class `09`) is plugged in |
+| eMMC | reads `/sys/block/mmcblk*/device/type` and `size` | An mmcblk device of type `MMC` (eMMC) is found, size captured. An SD card (type `SD`) does **not** count |
+| RTC | lists `/sys/class/rtc/rtc*`, then `hwclock` (x5, 1.5s apart) | An RTC exists and at least 2 of 5 timestamps differ (clock is ticking). Logs which RTC `hwclock` reads (rtc0) |
+| Camera Detect | `dmesg \| grep -iE "ov[0-9]{4}"` | A line naming an `ovNNNN` sensor says registered/detected, and no sensor line reports an error |
 
 ## Notes / things to tune for your board
 

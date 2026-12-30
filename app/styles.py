@@ -35,6 +35,24 @@ QGroupBox {
     font-weight: 600;
     color: #9fb3c8;
 }
+QCheckBox {
+    spacing: 6px;
+}
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #4a5a70;
+    border-radius: 3px;
+    background-color: #10151c;
+}
+QCheckBox::indicator:hover {
+    border: 1px solid #2a90ff;
+}
+QCheckBox::indicator:checked {
+    background-color: #10151c;
+    border: 1px solid #3ddc6e;
+    image: url(@CHECK_ICON@);
+}
 QGroupBox::title {
     subcontrol-origin: margin;
     left: 12px;
@@ -154,3 +172,9 @@ QPushButton#OpenBoardBtn:hover {
     background-color: #1c3352;
 }
 """
+
+# Green tick image for checked QCheckBoxes. Qt style sheets need an
+# absolute path with forward slashes (also on Windows / in the exe).
+import os as _os
+_CHECK_ICON = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "assets", "check_green.png")
+DARK_QSS = DARK_QSS.replace("@CHECK_ICON@", _CHECK_ICON.replace("\\", "/"))

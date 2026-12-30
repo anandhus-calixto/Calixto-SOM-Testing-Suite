@@ -8,4 +8,4 @@ Format MAJOR.MINOR.PATCH. On every change to the app:
 Then add an entry at the top of CHANGELOG.md. CHANGELOG.md explains this
 in full, with examples.
 """
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.0"

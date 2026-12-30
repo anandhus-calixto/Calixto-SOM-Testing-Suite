@@ -4,7 +4,10 @@ Top-level window: hosts a QStackedWidget that switches between the splash screen
 the board selection screen, and the test platform for whichever board was picked.
 """
 
+import os
+
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMainWindow, QStackedWidget
 
 from app.board_select import BoardSelectPage
@@ -17,6 +20,8 @@ class AppWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+        self.setWindowIcon(QIcon(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "assets", "calixto.ico")))
         # Opens the application in full window mode
         self.showMaximized()
         #self.resize(1180, 720)

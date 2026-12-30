@@ -108,8 +108,25 @@ def test_visual_display(session, log_fn, display_name="Display"):
 #    Ethernet port.
 # ----------------------------------------------------------------------
 def test_ethernet(session, log_fn, iface=None):
+    """With iface set, the port itself must have a link (carrier), an IP
+    and answer the ping on its own: `ping -I <iface>`. A plain ping takes
+    the default route, so on a multi-port board one good port made every
+    port pass."""
     cmd = f"ifconfig {iface}" if iface else "ifconfig"
     tag = f"ETH:{iface}" if iface else "ETH"
+
+    if iface:
+        out = session.run_command_capture(
+            f"echo \"CARRIER {iface} $(cat /sys/class/net/{iface}/carrier 2>/dev/null || echo none)\"",
+            wait_seconds=1.0)
+        m = re.search(r"^CARRIER \S+ (\w+)\s*$", out, re.MULTILINE)
+        carrier = m.group(1) if m else "?"
+        log_fn(f"[{tag}] Link (carrier): {carrier}")
+        if carrier == "none":
+            return False, f"Interface {iface} does not exist."
+        if carrier != "1":
+            return False, f"No link on {iface}: cable unplugged or PHY/port not working."
+
     log_fn(f"[{tag}] Running '{cmd}' ...")
     out = session.run_command_capture(cmd, wait_seconds=2.0)
 
@@ -121,13 +138,18 @@ def test_ethernet(session, log_fn, iface=None):
 
     ip_found = ip_matches[0]
     log_fn(f"[{tag}] IP detected: {ip_found}")
-    log_fn(f"[{tag}] Pinging 8.8.8.8 x10 ...")
 
-    out = session.run_command_capture("ping -c 10 8.8.8.8", wait_seconds=13.0)
-    replies = len(re.findall(r"bytes from", out))
+    ping_cmd = f"ping -I {iface} -c 10 8.8.8.8" if iface else "ping -c 10 8.8.8.8"
+    log_fn(f"[{tag}] Running '{ping_cmd}' ...")
+    out = session.run_command_capture(ping_cmd, wait_seconds=13.0)
+
+    m = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received", out)
+    replies = int(m.group(2)) if m else len(re.findall(r"bytes from", out))
 
     if replies >= 10:
-        return True, f"IP={ip_found}, ping 10/10 replies received."
+        return True, f"IP={ip_found}, ping 10/10 replies received" + (f" through {iface}." if iface else ".")
+    if re.search(r"unreachable", out, re.I):
+        return False, f"IP={ip_found}, but 8.8.8.8 is unreachable through {iface or 'the default route'} (no gateway on this port?)."
     elif replies > 0:
         return False, f"IP={ip_found}, only {replies}/10 ping replies received."
     else:
@@ -135,25 +157,38 @@ def test_ethernet(session, log_fn, iface=None):
 
 
 ROOT_HUB_IDS = {"1d6b:0001", "1d6b:0002", "1d6b:0003"}  # standard Linux root hubs
+USB_LIST_CMD = (
+    "for d in /sys/bus/usb/devices/*; do "
+    "[ -r $d/idVendor ] && "
+    "echo \"USBDEV ${d##*/} $(cat $d/idVendor):$(cat $d/idProduct) "
+    "$(cat $d/bDeviceClass) $(cat $d/product 2>/dev/null)\"; "
+    "done"
+)
+USB_LINE_RE = re.compile(r"^USBDEV (\S+) ([0-9a-fA-F]{4}:[0-9a-fA-F]{4}) ([0-9a-fA-F]{2}) ?(.*?)\s*$", re.MULTILINE)
 
 
 def test_usb_host(session, log_fn):
-    log_fn("[USB] Running 'lsusb' ...")
-    out = session.run_command_capture("lsusb", wait_seconds=2.0)
+    """Passes only for a real device plugged in: root hubs (usbN) and hub
+    chips (class 09) are skipped, so a hub on the board can't pass the
+    test on its own."""
+    log_fn("[USB] Listing USB devices ...")
+    out = session.run_command_capture(USB_LIST_CMD, wait_seconds=2.0)
 
-    devices = re.findall(
-        r"Bus (\d+) Device (\d+): ID ([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\s*(.*)", out
-    )
+    devices = USB_LINE_RE.findall(out)   # [(sysfs name, vid:pid, class, product)]
     if not devices:
-        return False, "lsusb returned no devices."
+        return False, "No USB devices listed (USB host controller not running?)."
 
-    real_devices = [d for d in devices if d[2].lower() not in ROOT_HUB_IDS]
+    real = []
+    for name, vidpid, cls, product in devices:
+        hub = name.startswith("usb") or cls.lower() == "09" or vidpid.lower() in ROOT_HUB_IDS
+        if not name.startswith("usb"):
+            log_fn(f"[USB] {name}: {vidpid} {product.strip()}" + ("  (hub, ignored)" if hub else ""))
+        if not hub:
+            real.append(f"{vidpid} {product.strip()}".strip())
 
-    if real_devices:
-        names = ", ".join(f"{d[2]} {d[3]}".strip() for d in real_devices)
-        return True, f"USB device(s) detected: {names}"
-    else:
-        return False, "Only root hub present, no external USB device detected."
+    if real:
+        return True, f"USB device(s) detected: {', '.join(real)}"
+    return False, "No USB device plugged in (only root hub / hub chips found)."
 
 
 # ----------------------------------------------------------------------
@@ -195,26 +230,66 @@ def test_usb_otg(session, log_fn):
 
 
 # ----------------------------------------------------------------------
-# 4. eMMC: lsblk -> find mmcblk0 and its size
+# 4. eMMC: the mmcblk device whose card type is "MMC"
 # ----------------------------------------------------------------------
+# An SD card is also an mmcblkN device, so the name alone can't tell
+# eMMC from SD: a board booted from SD with a dead eMMC would pass.
+# The kernel's card type (/sys/block/mmcblkN/device/type) is "MMC" for
+# eMMC and "SD" for an SD card. size is in 512-byte sectors.
+EMMC_LIST_CMD = (
+    "for d in /sys/block/mmcblk*; do "
+    "[ -r $d/device/type ] && "
+    "echo \"MMCDEV ${d##*/} $(cat $d/device/type) $(cat $d/size)\"; "
+    "done"
+)
+EMMC_LINE_RE = re.compile(r"^MMCDEV (mmcblk\d+) (\w+) (\d+)\s*$", re.MULTILINE)
+
+
+def _fmt_sectors(sectors):
+    size = int(sectors) * 512
+    for unit in ("B", "K", "M", "G", "T"):
+        if size < 1024 or unit == "T":
+            return f"{size:.1f}{unit}" if unit != "B" else f"{size}B"
+        size /= 1024.0
+
+
 def test_emmc(session, log_fn):
-    log_fn("[eMMC] Running 'lsblk' ...")
-    out = session.run_command_capture("lsblk", wait_seconds=2.0)
+    log_fn("[eMMC] Listing mmcblk devices and their card type (MMC = eMMC, SD = SD card) ...")
+    out = session.run_command_capture(EMMC_LIST_CMD, wait_seconds=2.0)
 
-    match = re.search(r"(mmcblk\d+)\s+\S+\s+\d+\s+(\S+)\s+\d+\s+disk", out)
-    if not match:
-        # fall back to a looser match in case column layout differs
-        match = re.search(r"(mmcblk\d+)\D+([\d.]+[KMGT])", out)
+    devices = EMMC_LINE_RE.findall(out)   # [(name, type, sectors)]
+    for name, ctype, sectors in devices:
+        log_fn(f"[eMMC] {name}: type={ctype}, size={_fmt_sectors(sectors)}")
 
-    if match:
-        return True, f"{match.group(1)} detected, size={match.group(2)}"
-    return False, "No mmcblk device found in lsblk output."
+    emmc = [(n, s) for n, t, s in devices if t.upper() == "MMC" and int(s) > 0]
+    if emmc:
+        name, sectors = emmc[0]
+        return True, f"{name} is eMMC, size={_fmt_sectors(sectors)}"
+
+    if devices:
+        found = ", ".join(f"{n} ({t})" for n, t, _s in devices)
+        return False, f"No eMMC found, only: {found}. The eMMC is missing or not detected."
+    return False, "No mmcblk device found (no eMMC, no SD card)."
 
 
 # ----------------------------------------------------------------------
 # 5. RTC: hwclock x5 in a loop, verify seconds are advancing
 # ----------------------------------------------------------------------
 def test_rtc(session, log_fn):
+    # Log which RTC hwclock reads (/dev/rtc -> rtc0). If the board has
+    # more than one (SoC RTC + external chip), rtc0 may not be the chip
+    # you mean to test.
+    out = session.run_command_capture(
+        "for r in /sys/class/rtc/rtc*; do echo \"RTCDEV ${r##*/} $(cat $r/name)\"; done",
+        wait_seconds=1.0)
+    rtcs = re.findall(r"^RTCDEV (rtc\d+) (.*?)\s*$", out, re.MULTILINE)
+    for dev, name in rtcs:
+        log_fn(f"[RTC] {dev}: {name}" + ("  <- used by hwclock" if dev == "rtc0" else ""))
+    if not rtcs:
+        return False, "No RTC device found under /sys/class/rtc."
+    if len(rtcs) > 1:
+        log_fn("[RTC] WARNING: more than one RTC, the test checks rtc0 only.")
+
     log_fn("[RTC] Reading 'hwclock' x5 ...")
     readings = []
     for i in range(5):
@@ -286,83 +361,147 @@ def test_can(session, log_fn, iface="main_mcan0", bitrate=200000, can_port=None)
 # ----------------------------------------------------------------------
 # 8. RS485: Setup ttyS1, transmit 5 frames, capture 5 response frames
 # ----------------------------------------------------------------------
-def _send_host_rs485_replies(host_port, baud, log_fn):
-    """Runs on a background thread: opens host_port and plays the
-    responder role that rs485-test.py used to do standalone."""
+RS485_BOARD_MSG = "Hello from AM62L RS485 test"
+RS485_HOST_MSG = "Reply from receiver"
+RS485_COUNT = 5
+
+
+class _HostListener:
+    """Reads the PC's RS485 adapter on a background thread while the board
+    transmits, so the test checks what the PC actually received."""
+
+    def __init__(self, ser, on_bytes):
+        self.ser = ser
+        self.on_bytes = on_bytes
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                data = self.ser.read(256)
+            except (serial.SerialException, OSError, TypeError):
+                break
+            if data:
+                self.on_bytes(data)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+
+def _send_host_rs485_replies(hs, log_fn):
+    """Runs on a background thread: writes the replies on the already-open
+    host port while the board's microcom (step 5) blocks the console."""
     try:
-        with serial.Serial(host_port, baudrate=baud, timeout=1.0) as hs:
-            time.sleep(0.5)  # let board finish switching to RX before we write
-            for i in range(1, 6):
-                msg = f"Reply from receiver {i}\r\n"
-                hs.write(msg.encode("utf-8"))
-                hs.flush()
-                log_fn(f"[RS485] Host TX: '{msg.strip()}'")
-                time.sleep(0.2)
-    except serial.SerialException as e:
-        log_fn(f"[RS485] ERROR opening/writing host_port {host_port}: {e}")
+        time.sleep(0.5)  # let board finish switching to RX before we write
+        for i in range(1, RS485_COUNT + 1):
+            msg = f"{RS485_HOST_MSG} {i}\r\n"
+            hs.write(msg.encode("utf-8"))
+            hs.flush()
+            log_fn(f"[RS485] Host TX: '{msg.strip()}'")
+            time.sleep(0.2)
+    except (serial.SerialException, OSError) as e:
+        log_fn(f"[RS485] ERROR writing host port: {e}")
 
 
 def test_rs485(session, log_fn, tty_dev="/dev/ttyS1", baud=115200, gpio_pin="595", host_port=None):
+    """Both directions must work: the PC adapter must receive all board
+    messages (board TX) and the board all PC replies (board RX). Before,
+    only board RX was checked, so a board that could not transmit passed."""
     log_fn(f"[RS485] Configuring {tty_dev} (Host port: {host_port or 'N/A'}) ...")
 
-    if not host_port:
+    hs = None
+    host_lines = []
+    line_buf = bytearray()
+
+    def on_host_bytes(data):
+        line_buf.extend(data)
+        while b"\n" in line_buf:
+            raw, _, rest = line_buf.partition(b"\n")
+            line_buf[:] = rest
+            line = raw.decode("utf-8", errors="replace").strip()
+            # Ignore our own replies in case the adapter echoes its TX
+            if line and not line.startswith(RS485_HOST_MSG):
+                host_lines.append(line)
+                log_fn(f"[RS485] Host RX: '{line}'")
+
+    if host_port:
+        try:
+            hs = serial.Serial(host_port, baudrate=baud, timeout=0.2)
+            hs.reset_input_buffer()
+        except serial.SerialException as e:
+            log_fn(f"[RS485] ERROR opening host port {host_port}: {e}")
+            return False, f"Could not open RS485 adapter on {host_port}."
+    else:
         log_fn("[RS485] WARNING: no host_port given, no reply will be sent, test will fail.")
 
-    # 1. Export GPIO and set direction HIGH for Transmission (TX)
-    session.run_command_capture(f"echo {gpio_pin} > /sys/class/gpio/export", wait_seconds=0.5)
-    session.run_command_capture(f"echo out > /sys/class/gpio/gpio{gpio_pin}/direction", wait_seconds=0.5)
-    session.run_command_capture(f"echo 1 > /sys/class/gpio/gpio{gpio_pin}/value", wait_seconds=0.5)
+    host_ok = 0
+    try:
+        # 1. Export GPIO and set direction HIGH for Transmission (TX)
+        session.run_command_capture(f"echo {gpio_pin} > /sys/class/gpio/export", wait_seconds=0.5)
+        session.run_command_capture(f"echo out > /sys/class/gpio/gpio{gpio_pin}/direction", wait_seconds=0.5)
+        session.run_command_capture(f"echo 1 > /sys/class/gpio/gpio{gpio_pin}/value", wait_seconds=0.5)
 
-    # 2. Configure serial port parameters matching EVB script
-    session.run_command_capture(
-        f"stty -F {tty_dev} {baud} cs8 -cstopb -parenb -echo -icanon -ixon",
-        wait_seconds=1.0
-    )
-
-    # 3. Transmit 5 test messages matching host responder expectation
-    log_fn(f"[RS485] Transmitting 5 test messages on {tty_dev} ...")
-    send_cmd = (
-        f"i=1; while [ \"$i\" -le 5 ]; do "
-        f"echo \"Hello from AM62L RS485 test $i\" > {tty_dev}; "
-        f"sleep 0.5; "
-        f"i=$(expr $i + 1); "
-        f"done"
-    )
-    session.run_command_capture(send_cmd, wait_seconds=3.5)
-
-    # 4. Set GPIO LOW for Receive (RX) mode
-    log_fn(f"[RS485] Switching GPIO {gpio_pin} to RX mode ...")
-    session.run_command_capture(f"echo 0 > /sys/class/gpio/gpio{gpio_pin}/value", wait_seconds=0.5)
-
-    # 4b. Fire host-side reply TX in parallel, board's microcom (step 5) blocks
-    reply_thread = None
-    if host_port:
-        reply_thread = threading.Thread(
-            target=_send_host_rs485_replies,
-            args=(host_port, baud, log_fn),
-            daemon=True,
+        # 2. Configure serial port parameters matching EVB script
+        session.run_command_capture(
+            f"stty -F {tty_dev} {baud} cs8 -cstopb -parenb -echo -icanon -ixon",
+            wait_seconds=1.0
         )
-        reply_thread.start()
 
-    # 5. Capture incoming reply lines using microcom
-    log_fn(f"[RS485] Listening for replies from host ...")
-    rx_out = session.run_command_capture(f"microcom -t 3000 -s {baud} -X {tty_dev}", wait_seconds=4.0)
+        # 3. Transmit test messages while the PC adapter listens
+        listener = _HostListener(hs, on_host_bytes).start() if hs else None
+        log_fn(f"[RS485] Transmitting {RS485_COUNT} test messages on {tty_dev} ...")
+        send_cmd = (
+            f"i=1; while [ \"$i\" -le {RS485_COUNT} ]; do "
+            f"echo \"{RS485_BOARD_MSG} $i\" > {tty_dev}; "
+            f"sleep 0.5; "
+            f"i=$(expr $i + 1); "
+            f"done"
+        )
+        session.run_command_capture(send_cmd, wait_seconds=3.5)
+        if listener:
+            time.sleep(0.3)
+            listener.stop()
+        host_ok = sum(1 for l in host_lines if l.startswith(RS485_BOARD_MSG))
+        log_fn(f"[RS485] PC adapter received {host_ok}/{RS485_COUNT} messages from the board.")
 
-    if reply_thread:
-        reply_thread.join(timeout=2.0)
+        # 4. Set GPIO LOW for Receive (RX) mode
+        log_fn(f"[RS485] Switching GPIO {gpio_pin} to RX mode ...")
+        session.run_command_capture(f"echo 0 > /sys/class/gpio/gpio{gpio_pin}/value", wait_seconds=0.5)
 
-    # 6. Clean up GPIO pin
-    session.run_command_capture(f"echo {gpio_pin} > /sys/class/gpio/unexport", wait_seconds=0.5)
+        # 4b. Fire host-side reply TX in parallel, board's microcom (step 5) blocks
+        reply_thread = None
+        if hs:
+            reply_thread = threading.Thread(
+                target=_send_host_rs485_replies, args=(hs, log_fn), daemon=True)
+            reply_thread.start()
 
-    replies_found = len(re.findall(r"Reply from receiver", rx_out, re.I))
-    log_fn(f"[RS485] Captured {replies_found}/5 reply messages.")
+        # 5. Capture incoming reply lines using microcom
+        log_fn(f"[RS485] Listening for replies from host ...")
+        rx_out = session.run_command_capture(f"microcom -t 3000 -s {baud} -X {tty_dev}", wait_seconds=4.0)
 
-    if replies_found >= 5:
-        return True, f"RS485 test passed: Received {replies_found}/5 reply lines on {tty_dev}."
-    elif replies_found > 0:
-        return False, f"RS485 test failed: Only received {replies_found}/5 reply lines."
-    else:
-        return False, f"RS485 test failed: No replies received on {tty_dev}."
+        if reply_thread:
+            reply_thread.join(timeout=2.0)
+
+        # 6. Clean up GPIO pin
+        session.run_command_capture(f"echo {gpio_pin} > /sys/class/gpio/unexport", wait_seconds=0.5)
+    finally:
+        if hs:
+            hs.close()
+
+    replies_found = len(re.findall(RS485_HOST_MSG, rx_out, re.I))
+    log_fn(f"[RS485] Board received {replies_found}/{RS485_COUNT} reply messages.")
+
+    n = RS485_COUNT
+    summary = f"board->PC {host_ok}/{n}, PC->board {replies_found}/{n} on {tty_dev}"
+    if host_ok >= n and replies_found >= n:
+        return True, f"RS485 test passed: {summary}."
+    return False, f"RS485 test failed: {summary}."
 
 
 # ----------------------------------------------------------------------

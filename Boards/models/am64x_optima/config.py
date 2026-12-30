@@ -44,6 +44,31 @@ BOARD = {
     },
     # AM64x has no display subsystem
     "displays": [],
+    # Manual checks, ticked by the operator before the tests. Groups and
+    # items follow the "VISUAL INSPECTION OF SOM" / "POWER SECTION" columns
+    # of AM64X_Test_Report.xlsx. Exported to the report as
+    # "<group> - <item>": PASS when ticked, "FAIL: <details>" when a fault
+    # is reported, NOT CHECKED otherwise.
+    # A plain string is a tick box. A tuple (name, fault word, prompt) is a
+    # tick box "No <name>" plus a "<fault word>..." button that opens a box
+    # to list the faults.
+    "inspection": [
+        ("Visual Inspection", [
+            ("Component Missing", "Missing",
+             "List the missing components (e.g. R12, C45, U3):"),
+            ("Damage", "Damaged",
+             "Describe the damage (component and what is wrong):"),
+        ]),
+        ("Power Section", [
+            "VDD_3V3_IN",
+            "VDD_3V3",
+            "VDD_1V8",
+            "VDD_0V75",
+            "VDD_1V1",
+            "VDDA_0V85",
+            "VDD_2V5",
+        ]),
+    ],
     "order": 15,
     "enabled": True,
 }
